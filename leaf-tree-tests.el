@@ -45,6 +45,9 @@
 (defconst leaf-tree-test--sample
   "(leaf outer\n  :config\n  (leaf inner))\n(leaf last)\n")
 
+(defconst leaf-tree-test--inline-sample
+  "(leaf outer :config (leaf inner)) (leaf last)\n")
+
 (defun leaf-tree-test--names (entries)
   "Return the names and nesting of Imenu ENTRIES without positions."
   (mapcar (lambda (entry)
@@ -68,6 +71,20 @@
          "\"multiline\n(leaf in-string)\n\"\n;; (leaf in-comment)\n(leaf unfinished\n\t(leaf complete)\n"
        (leaf-tree-test--names (leaf-tree--create-index)))
      '(("leaf-tree" "unfinished" "complete")))
+    (:equal
+     (leaf-tree-test--with-source leaf-tree-test--inline-sample
+       (leaf-tree-test--names (leaf-tree--create-index)))
+     '(("leaf-tree" ("outer" "inner") "last")))
+    (:equal
+     (let ((leaf-tree-flat t))
+       (leaf-tree-test--with-source leaf-tree-test--inline-sample
+         (leaf-tree-test--names (leaf-tree--create-index))))
+     '(("leaf-tree (flat)" "outer" "inner" "last")))
+    (:equal
+     (leaf-tree-test--with-source
+         "(list foo\\(leaf escaped \"(leaf string)\") ; (leaf comment)\n(leaf real)\n"
+       (leaf-tree-test--names (leaf-tree--create-index)))
+     '(("leaf-tree" "real")))
     (:equal
      (leaf-tree-test--with-source ""
        (leaf-tree-test--names (leaf-tree--create-index)))
@@ -128,6 +145,17 @@
                imenu-list--timer)))
      '(t t nil nil nil))
     (:equal
+     (leaf-tree-test--with-source leaf-tree-test--sample
+       (let ((function imenu-create-index-function)
+             (imenu-list-focus-after-activation nil))
+         (leaf-tree-mode 1)
+         (with-selected-window (get-buffer-window imenu-list-buffer-name)
+           (call-interactively (key-binding (kbd "q"))))
+         (list leaf-tree-mode
+               (eq imenu-create-index-function function)
+               (get-buffer-window imenu-list-buffer-name))))
+     '(nil t nil))
+    (:equal
      (leaf-tree-test--with-source
          (concat "(defun ordinary () nil)\n" leaf-tree-test--sample)
        (let ((imenu-list-focus-after-activation nil))
@@ -137,7 +165,8 @@
                (let ((window (get-buffer-window imenu-list-buffer-name))
                      (timer imenu-list--timer))
                  (leaf-tree-mode 1)
-                 (leaf-tree-mode -1)
+                 (with-selected-window window
+                   (call-interactively (key-binding (kbd "q"))))
                  (list imenu-list-minor-mode
                        (eq window (get-buffer-window imenu-list-buffer-name))
                        (eq timer imenu-list--timer)

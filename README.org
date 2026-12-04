@@ -51,7 +51,7 @@ To activate the sidebar, run:
 M-x leaf-tree-mode
 #+end_example
 
-The sidebar will display a hierarchical tree of all =leaf= declarations in your current buffer. Click or press =RET= to jump to a definition. Press =TAB= to fold or unfold a group. Activating the top-level =leaf-tree= heading also toggles the whole tree. Run =M-x leaf-tree-mode= again from the source buffer to restore its usual Imenu index.
+The sidebar will display a hierarchical tree of all =leaf= declarations in your current buffer. Click or press =RET= to jump to a definition. Press =TAB= to fold or unfold a group. Activating the top-level =leaf-tree= heading also toggles the whole tree. Press =q= in the sidebar or run =M-x leaf-tree-mode= again from the source buffer to restore its usual Imenu index.
 
 * Configuration
 

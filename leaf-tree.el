@@ -53,7 +53,7 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
   :type 'boolean)
 
 (defcustom leaf-tree-regexp
-  "^[ \t]*(\\(leaf\\)\\_>\\s-+\\(\\(?:\\sw\\|\\s_\\|\\\\.\\)+\\)"
+  "(\\(leaf\\)\\_>\\s-+\\(\\(?:\\sw\\|\\s_\\|\\\\.\\)+\\)"
   "Match a leaf form and capture its operator and name in groups 1 and 2."
   :group 'leaf-tree
   :type 'regexp)
@@ -80,7 +80,8 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
                      (goto-char start)
                      (skip-chars-forward " \t")
                      (point))))
-        (unless (nth 8 (save-excursion (syntax-ppss open)))
+        ;; After a real opening parenthesis, OPEN is the innermost list.
+        (when (eq open (nth 1 (save-excursion (syntax-ppss (1+ open)))))
           (let* ((marker (copy-marker open))
                  (end (unless leaf-tree-flat
                         (condition-case nil
@@ -140,12 +141,22 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
         (goto-char point)
         (leaf-tree--activate-entry)))))
 
+(defun leaf-tree--quit-sidebar ()
+  "Exit leaf-tree in the buffer displayed by the sidebar."
+  (interactive)
+  (let ((source imenu-list--displayed-buffer))
+    (if (and (buffer-live-p source) (buffer-local-value 'leaf-tree-mode source))
+        (with-current-buffer source
+          (leaf-tree-mode -1))
+      (imenu-list-quit-window))))
+
 (define-minor-mode leaf-tree--sidebar-mode
-  "Use leaf-tree activation commands in the Imenu List sidebar."
+  "Use leaf-tree commands in the Imenu List sidebar."
   :group 'leaf-tree
   :keymap (let ((map (make-sparse-keymap)))
             (define-key map (kbd "RET") #'leaf-tree--activate-entry)
             (define-key map (kbd "SPC") #'leaf-tree--display-entry)
+            (define-key map (kbd "q") #'leaf-tree--quit-sidebar)
             map))
 
 (defun leaf-tree--update-sidebar ()
