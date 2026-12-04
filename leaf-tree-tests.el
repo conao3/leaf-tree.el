@@ -127,23 +127,70 @@
            (leaf-tree--activate-entry)
            (forward-line)
            (not (null (invisible-p (point)))))))
-     t)))
+     t)
+    (:equal
+     (leaf-tree-test--with-source leaf-tree-test--sample
+       (let ((imenu-list-focus-after-activation nil))
+         (leaf-tree-mode 1)
+         (with-selected-window (get-buffer-window imenu-list-buffer-name)
+           (goto-char (point-min))
+           (forward-line)
+           (hs-toggle-hiding))
+         ;; Change the position of the folded group and add a sibling.
+         (goto-char (point-min))
+         (insert "(leaf first)\n")
+         (with-selected-window (get-buffer-window imenu-list-buffer-name)
+           (imenu-list-refresh)
+           (goto-char (point-min))
+           (forward-line 3)
+           (list (not (null (invisible-p (point))))
+                 (progn
+                   (forward-line -1)
+                   (hs-toggle-hiding)
+                   (imenu-list-refresh)
+                   (goto-char (point-min))
+                   (forward-line 3)
+                   (invisible-p (point)))))))
+     '(t nil))))
+
+(cort-deftest leaf-tree/switch
+  '((:equal
+     (leaf-tree-test--with-source "(leaf outer :config (leaf inner))"
+       (let ((imenu-list-focus-after-activation nil)
+             (first (current-buffer)))
+         (leaf-tree-mode 1)
+         (with-selected-window (get-buffer-window imenu-list-buffer-name)
+           (goto-char (point-min))
+           (hs-toggle-hiding))
+         (leaf-tree-test--with-source "(leaf second)"
+           (leaf-tree-mode 1)
+           (switch-to-buffer first)
+           (imenu-list-update)
+           (with-selected-window (get-buffer-window imenu-list-buffer-name)
+             (goto-char (point-min))
+             (forward-line)
+             (list (eq imenu-list--displayed-buffer first)
+                   (mapcar #'car imenu-list--line-entries)
+                   (not (null (invisible-p (point)))))))))
+     '(t ("leaf-tree" "outer" "inner") t))))
 
 (cort-deftest leaf-tree/lifecycle
   '((:equal
      (leaf-tree-test--with-source leaf-tree-test--sample
        (let ((function imenu-create-index-function)
              (hooks (default-value 'imenu-list-update-hook))
+             (buffer-hooks (default-value 'buffer-list-update-hook))
              (imenu-list-focus-after-activation nil))
          (leaf-tree-mode 1)
          (leaf-tree-mode 1)
          (leaf-tree-mode -1)
          (list (eq imenu-create-index-function function)
                (equal (default-value 'imenu-list-update-hook) hooks)
+               (equal (default-value 'buffer-list-update-hook) buffer-hooks)
                (get-buffer-window imenu-list-buffer-name)
                imenu-list-minor-mode
                imenu-list--timer)))
-     '(t t nil nil nil))
+     '(t t t nil nil nil))
     (:equal
      (leaf-tree-test--with-source leaf-tree-test--sample
        (let ((function imenu-create-index-function)

@@ -31,6 +31,7 @@
 ;;; Code:
 
 (require 'cl-lib)
+(require 'hideshow)
 (require 'imenu)
 (require 'imenu-list)
 
@@ -61,6 +62,12 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
 (defvar-local leaf-tree--imenu-settings nil
   "Imenu bindings to restore when `leaf-tree-mode' ends.")
 
+(defvar-local leaf-tree--folds nil
+  "Groups folded in the sidebar for this source buffer.")
+
+(defvar-local leaf-tree--sidebar-render nil
+  "Source buffer and character modification tick of the last sidebar render.")
+
 (defvar leaf-tree--buffers nil
   "Buffers using `leaf-tree-mode'.")
 
@@ -82,7 +89,7 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
                      (point))))
         ;; After a real opening parenthesis, OPEN is the innermost list.
         (when (eq open (nth 1 (save-excursion (syntax-ppss (1+ open)))))
-          (let* ((marker (copy-marker open))
+          (let* ((marker (copy-marker open t))
                  (end (unless leaf-tree-flat
                         (condition-case nil
                             (scan-sexps open 1)
@@ -106,9 +113,30 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
                 (cons title entries)
               (cons title (copy-marker (point-min))))))))
 
-(defun leaf-tree--sidebar-entry ()
-  "Return the Imenu entry on the current sidebar line."
-  (nth (1- (line-number-at-pos)) imenu-list--line-entries))
+(defun leaf-tree--sidebar-entry (&optional position)
+  "Return the Imenu entry on the sidebar line at POSITION or point."
+  (nth (1- (line-number-at-pos position)) imenu-list--line-entries))
+
+(defun leaf-tree--group-key (entry)
+  "Identify group ENTRY by its title and source marker."
+  (cons (car entry) (get-text-property 0 'leaf-tree-position (car entry))))
+
+(defun leaf-tree--remember-folds (begin end)
+  "Record sidebar folds before its contents from BEGIN to END are replaced."
+  (let ((source (car leaf-tree--sidebar-render)))
+    (when (and (buffer-live-p source)
+               (< begin end) (= begin (point-min)) (= end (point-max)))
+      (let (folds)
+        (dolist (overlay (overlays-in begin end))
+          (when (eq (overlay-get overlay 'hs) 'code)
+            (when (< (overlay-start overlay) (overlay-end overlay))
+              (let ((entry (leaf-tree--sidebar-entry (overlay-start overlay))))
+                (when (imenu--subalist-p entry)
+                  (push (leaf-tree--group-key entry) folds))))
+            ;; Older Hideshow versions leave empty overlays after erasure.
+            (delete-overlay overlay)))
+        (with-current-buffer source
+          (setq leaf-tree--folds folds))))))
 
 (defun leaf-tree--activate-entry ()
   "Jump to the leaf at point, or toggle a group."
@@ -157,28 +185,58 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
             (define-key map (kbd "RET") #'leaf-tree--activate-entry)
             (define-key map (kbd "SPC") #'leaf-tree--display-entry)
             (define-key map (kbd "q") #'leaf-tree--quit-sidebar)
-            map))
+            map)
+  (if leaf-tree--sidebar-mode
+      (add-hook 'before-change-functions #'leaf-tree--remember-folds nil t)
+    (remove-hook 'before-change-functions #'leaf-tree--remember-folds t)
+    (setq leaf-tree--sidebar-render nil)))
 
 (defun leaf-tree--update-sidebar ()
-  "Install leaf group actions on buttons in the current sidebar."
-  (let ((active (and (buffer-live-p imenu-list--displayed-buffer)
-                     (buffer-local-value 'leaf-tree-mode imenu-list--displayed-buffer))))
+  "Install leaf group actions and restore folds after a sidebar redraw."
+  (let* ((source imenu-list--displayed-buffer)
+         (active (and (buffer-live-p source)
+                      (buffer-local-value 'leaf-tree-mode source))))
     (with-current-buffer (imenu-list-get-buffer-create)
       (leaf-tree--sidebar-mode (if active 1 -1))
       (when active
-        (save-excursion
-          (goto-char (point-min))
-          (dolist (entry imenu-list--line-entries)
-            (when (imenu--subalist-p entry)
-              (let ((button (next-button (point) t)))
-                (when button
-                  (button-put button 'action #'leaf-tree--click-entry)
-                  (button-put button 'help-echo
-                              (if (and (not leaf-tree-click-group-to-hide)
-                                       (get-text-property 0 'leaf-tree-position (car entry)))
-                                  (format "Go to: %s" (car entry))
-                                (format "Toggle: %s" (car entry)))))))
-            (forward-line)))))))
+        (let* ((render (cons source (buffer-chars-modified-tick)))
+               (folds (unless (equal render leaf-tree--sidebar-render)
+                        (buffer-local-value 'leaf-tree--folds source)))
+               folded-lines)
+          (setq leaf-tree--sidebar-render render)
+          (save-excursion
+            (goto-char (point-min))
+            (dolist (entry imenu-list--line-entries)
+              (when (imenu--subalist-p entry)
+                (let ((key (leaf-tree--group-key entry))
+                      (button (next-button (point) t)))
+                  (when (member key folds)
+                    (push (point) folded-lines))
+                  (when button
+                    (button-put button 'action #'leaf-tree--click-entry)
+                    (button-put button 'help-echo
+                                (format (if (and (cdr key)
+                                                 (not leaf-tree-click-group-to-hide))
+                                            "Go to: %s"
+                                          "Toggle: %s")
+                                        (car entry))))))
+              (forward-line))
+            (let ((hs-allow-nesting t)
+                  (hs-hide-hook nil))
+              (dolist (line folded-lines)
+                (goto-char line)
+                (hs-hide-block)))))))))
+
+(defun leaf-tree--invalidate-sidebar-location ()
+  "Reset the sidebar location when switching buffers."
+  ;; Imenu List compares marker positions without comparing their buffers.
+  (let ((previous (and imenu-list--last-location
+                       (marker-buffer imenu-list--last-location)))
+        (source (window-buffer (selected-window))))
+    (when (and previous (not (eq previous source))
+               (or (memq source leaf-tree--buffers)
+                   (memq previous leaf-tree--buffers)))
+      (setq imenu-list--last-location nil))))
 
 (defun leaf-tree--sidebar-windows ()
   "Return windows displaying the Imenu List sidebar."
@@ -199,6 +257,7 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
     (add-hook 'kill-buffer-hook #'leaf-tree--disable nil t)
     (cl-pushnew (current-buffer) leaf-tree--buffers)
     (add-hook 'imenu-list-update-hook #'leaf-tree--update-sidebar)
+    (add-hook 'buffer-list-update-hook #'leaf-tree--invalidate-sidebar-location)
     (let ((windows (leaf-tree--sidebar-windows)))
       (cond
        ((and (not windows) (not imenu-list-minor-mode))
@@ -224,6 +283,7 @@ With RESTORE-INDEX, refresh the ordinary index of the current buffer."
             (set (make-local-variable symbol) (nth 2 setting))
           (kill-local-variable symbol))))
     (setq leaf-tree--imenu-settings nil
+          leaf-tree--folds nil
           leaf-tree--buffers (delq (current-buffer) leaf-tree--buffers))
     (remove-hook 'change-major-mode-hook #'leaf-tree--disable t)
     (remove-hook 'kill-buffer-hook #'leaf-tree--disable t)
@@ -237,9 +297,11 @@ With RESTORE-INDEX, refresh the ordinary index of the current buffer."
           (with-current-buffer sidebar
             (leaf-tree--sidebar-mode -1)
             (let ((inhibit-read-only t))
+              (remove-overlays (point-min) (point-max) 'hs 'code)
               (erase-buffer))))))
     (unless leaf-tree--buffers
       (remove-hook 'imenu-list-update-hook #'leaf-tree--update-sidebar)
+      (remove-hook 'buffer-list-update-hook #'leaf-tree--invalidate-sidebar-location)
       (when (and leaf-tree--started-imenu-list imenu-list-minor-mode)
         (imenu-list-minor-mode -1))
       (dolist (window (leaf-tree--sidebar-windows))
