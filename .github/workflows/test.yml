@@ -35,6 +35,5 @@ jobs:
       - name: Install dependencies
         run: cask install
 
-      - name: Run tests
-        run: make test
-        continue-on-error: ${{ matrix.emacs_version == 'snapshot' }}
+      - name: Run lint and tests
+        run: make check

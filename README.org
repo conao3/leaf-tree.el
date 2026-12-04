@@ -51,7 +51,7 @@ To activate the sidebar, run:
 M-x leaf-tree-mode
 #+end_example
 
-The sidebar will display a hierarchical tree of all =leaf= declarations in your current buffer. Click on any entry to jump to its definition.
+The sidebar will display a hierarchical tree of all =leaf= declarations in your current buffer. Click or press =RET= to jump to a definition. Press =TAB= to fold or unfold a group. Activating the top-level =leaf-tree= heading also toggles the whole tree. Run =M-x leaf-tree-mode= again from the source buffer to restore its usual Imenu index.
 
 * Configuration
 
@@ -78,9 +78,9 @@ Contributions are welcome. Please feel free to submit issues and pull requests o
    export PATH="$HOME/.cask/bin:$PATH"
    #+end_src
 
-2. Run tests:
+2. Run lint and tests:
    #+begin_src shell
-   make test
+   make check
    #+end_src
 
 * License

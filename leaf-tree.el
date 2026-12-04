@@ -1,10 +1,10 @@
-;;; leaf-tree.el --- Interactive side-bar feature for init.el using leaf  -*- lexical-binding: t; -*-
+;;; leaf-tree.el --- Sidebar for leaf configurations  -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2020  Naoya Yamashita
 
 ;; Author: Naoya Yamashita <conao3@gmail.com>
 ;; Version: 1.0.0
-;; Keywords: convenience leaf
+;; Keywords: convenience
 ;; Package-Requires: ((emacs "25.1") (imenu-list "0.9"))
 ;; URL: https://github.com/conao3/leaf-tree.el
 
@@ -23,16 +23,15 @@
 
 ;;; Commentary:
 
-;; Interactive side-bar feature for init.el using leaf.el.
+;; Browse leaf forms in your Emacs initialization file.
 
 ;; To use this package, just invoke `M-x leaf-tree-mode'.
 
 
 ;;; Code:
 
-(require 'seq)
 (require 'cl-lib)
-(require 'subr-x)
+(require 'imenu)
 (require 'imenu-list)
 
 (defgroup leaf-tree nil
@@ -42,214 +41,218 @@
   :link '(url-link :tag "Github" "https://github.com/conao3/leaf-tree.el"))
 
 (defcustom leaf-tree-flat nil
-  "Non-nil means make leaf-tree flat."
+  "Whether to show all leaf forms at the same depth."
   :group 'leaf-tree
   :type 'boolean)
 
 (defcustom leaf-tree-click-group-to-hide nil
-  "Non-nil means hide child leaf-tree when click group line."
+  "Whether to toggle a group when activating its line.
+When nil, activating a leaf group jumps to its definition.
+Use \\[hs-toggle-hiding] to fold or unfold a group independently."
   :group 'leaf-tree
   :type 'boolean)
 
-(defcustom leaf-tree-regexp (eval-when-compile
-                              (require 'regexp-opt)
-                              (concat "^\\s-*("
-                                      (regexp-opt '("leaf") 'symbols)
-                                      "\\s-+\\("
-                                      (or (bound-and-true-p lisp-mode-symbol-regexp)
-                                          "\\(?:\\sw\\|\\s_\\|\\\\.\\)+")
-                                      "\\)"))
-  "Regexp search `leaf'.
-Regexp must have 2 group, for OP and LEAF--NAME.
-See `leaf-enable-imenu-support' to reference regexp."
+(defcustom leaf-tree-regexp
+  "^[ \t]*(\\(leaf\\)\\_>\\s-+\\(\\(?:\\sw\\|\\s_\\|\\\\.\\)+\\)"
+  "Match a leaf form and capture its operator and name in groups 1 and 2."
   :group 'leaf-tree
-  :type 'string)
+  :type 'regexp)
 
-
-;;; Function
+(defvar-local leaf-tree--imenu-settings nil
+  "Imenu bindings to restore when `leaf-tree-mode' ends.")
 
-(defvar leaf-tree-mode)
-(defvar leaf-tree--imenu--index-alist nil
-  "Internal variable using `leaf-tree'.
-The value is the same format as `imenu--index-alist'.
+(defvar leaf-tree--buffers nil
+  "Buffers using `leaf-tree-mode'.")
 
-`imenu--index-alist' is alist like below format.
-  imenu--index-alist := TREE
-    TREE    := nil | (<GROUP | NODE>*)
-    GROUP   := (<GROUP | (G_TITLE NODE+)>*)
-    NODE    := (N_TITLE . MARKER)
-    G_TITLE := <string>      ; Group title
-    N_TITLE := <string>      ; Node title
-    MARKER  := <marker>      ; Marker at definition beginning")
+(defvar leaf-tree--started-imenu-list nil
+  "Whether leaf-tree started `imenu-list-minor-mode'.")
 
-(defun leaf-tree--forward-sexp (&optional arg)
-  "Move forward across one balanced expression (sexp).
-With ARG, do it that many times.  see `forward-sexp'."
-  (let ((prev (point)))
-    (condition-case _
-        (progn
-          (apply #'forward-sexp `(,arg))
-          (not (equal prev (point))))
-      (scan-error nil))))
+(defvar leaf-tree--opened-windows nil
+  "Sidebar windows opened while enabling leaf-tree.")
 
-(defun leaf-tree--imenu--list-rescan-imenu ()
-  "Create `leaf' index alist for the current buffer.
-This function modify `leaf-tree--imenu--index-alist'."
-  (let (acc)
-    (setq acc (lambda (&optional contents)
-                (while (and (re-search-forward leaf-tree-regexp nil t))
-                  (let* ((beg (match-beginning 0))
-                         ;; (op (match-string 1))
-                         (leaf--name (match-string-no-properties 2))
-                         (leaf--end (save-excursion
-                                      (goto-char beg) (and (leaf-tree--forward-sexp) (point)))))
-                    (if-let (child (save-restriction
-                                     ;; Narrow this leaf and skip to next leaf
-                                     (narrow-to-region beg leaf--end)
-                                     (funcall acc)))
-                        (push `(,leaf--name ,@child . ,(set-marker (make-marker) beg)) contents)
-                      (push `(,leaf--name . ,(set-marker (make-marker) beg)) contents))
-                    (goto-char leaf--end)))
-                (nreverse contents)))
-    (save-excursion
-      (goto-char (point-min))
-      (setq leaf-tree--imenu--index-alist `(("leaf-tree" ,@(funcall acc)))))))
+(defun leaf-tree--scan (limit)
+  "Collect leaf entries before LIMIT, starting at point."
+  (let (entries)
+    (while (re-search-forward leaf-tree-regexp limit t)
+      (let* ((start (match-beginning 0))
+             (name (match-string-no-properties 2))
+             (open (save-excursion
+                     (goto-char start)
+                     (skip-chars-forward " \t")
+                     (point))))
+        (unless (nth 8 (save-excursion (syntax-ppss open)))
+          (let* ((marker (copy-marker open))
+                 (end (unless leaf-tree-flat
+                        (condition-case nil
+                            (scan-sexps open 1)
+                          (scan-error nil))))
+                 (children (when (and end (<= end limit))
+                             (prog1 (leaf-tree--scan (1- end))
+                               (goto-char end)))))
+            (push (if children
+                      (cons (propertize name 'leaf-tree-position marker) children)
+                    (cons name marker))
+                  entries)))))
+    (nreverse entries)))
 
-(defun leaf-tree--imenu--list-rescan-imenu--flat ()
-  "Create `leaf' index alist for the current buffer.
-This function modify `leaf-tree--imenu--index-alist' in flat list."
-  (let (ret)
-    (save-excursion
-      (goto-char (point-min))
-      (while (re-search-forward leaf-tree-regexp nil t)
-        (let ((beg (match-beginning 0))
-              ;; (op (match-string 1))
-              (leaf--name (match-string-no-properties 2)))
-          (push `(,leaf--name . ,(set-marker (make-marker) beg)) ret))))
-    (setq leaf-tree--imenu--index-alist `(("leaf-tree (flat)" ,@(nreverse ret))))))
+(defun leaf-tree--create-index ()
+  "Return an Imenu index of the current buffer's leaf forms."
+  (save-excursion
+    (goto-char (point-min))
+    (let ((entries (leaf-tree--scan (point-max)))
+          (title (if leaf-tree-flat "leaf-tree (flat)" "leaf-tree")))
+      (list (if entries
+                (cons title entries)
+              (cons title (copy-marker (point-min))))))))
 
-
-;;; Advice
+(defun leaf-tree--sidebar-entry ()
+  "Return the Imenu entry on the current sidebar line."
+  (nth (1- (line-number-at-pos)) imenu-list--line-entries))
 
-(defvar leaf-tree-advice-alist
-  '((imenu-list-collect-entries . leaf-tree--advice-imenu-list-collect-entries)
-    (imenu-list--find-entry     . leaf-tree--advice-imenu-list--find-entry)
-    (imenu-list--insert-entry   . leaf-tree--advice-imenu-list--insert-entry)
-    (imenu-list--insert-entries-internal . leaf-tree--advice-imenu-list--insert-entries-internal))
-  "Alist for leaf-tree advice.
-See `leaf-tree--setup' and `leaf-tree--teardown'.")
+(defun leaf-tree--activate-entry ()
+  "Jump to the leaf at point, or toggle a group."
+  (interactive)
+  (let* ((entry (leaf-tree--sidebar-entry))
+         (group (imenu--subalist-p entry))
+         (position (and group (get-text-property 0 'leaf-tree-position (car entry)))))
+    (cond
+     ((and group (or leaf-tree-click-group-to-hide (not position)))
+      (hs-toggle-hiding))
+     (position
+      (pop-to-buffer imenu-list--displayed-buffer)
+      (imenu (cons (car entry) position))
+      (run-hooks 'imenu-list-after-jump-hook))
+     (entry (imenu-list-goto-entry)))))
 
-(defun leaf-tree--advice-imenu-list-collect-entries (fn &rest args)
-  "Around advice for FN with ARGS.
-This code based on `imenu-list' (2019/03/15 hash:4600873)
-See `imenu-list-collect-entries'."
-  (if (not leaf-tree-mode)
-      (apply fn args)
-    (if leaf-tree-flat         ; renew `leaf-tree--imenu--index-alist'
-        (leaf-tree--imenu--list-rescan-imenu--flat)
-      (leaf-tree--imenu--list-rescan-imenu))
-    (setq imenu-list--imenu-entries leaf-tree--imenu--index-alist)
-    (setq imenu-list--displayed-buffer (current-buffer))))
+(defun leaf-tree--display-entry ()
+  "Activate the entry at point and keep focus on the sidebar."
+  (interactive)
+  (save-selected-window
+    (leaf-tree--activate-entry)))
 
-(defun leaf-tree--advice-imenu-list--find-entry (fn &rest args)
-  "Around advice for FN with ARGS.
-This code based on `imenu-list' (2019/03/15 hash:4600873)
-See `imenu-list--find-entry'."
-  (let ((buf (or imenu-list--displayed-buffer (current-buffer))))
-    (if (not (buffer-local-value 'leaf-tree-mode buf))
-        (apply fn args)
-      (let ((entry (nth (1- (line-number-at-pos)) imenu-list--line-entries)))
-        (if (not (listp (cdr entry)))
-            entry
-          `(,(car entry) . ,(cdr (last entry))))))))
+(defun leaf-tree--click-entry (event)
+  "Activate the sidebar entry clicked in mouse EVENT."
+  (let* ((position (event-end event))
+         (window (posn-window position))
+         (point (posn-point position)))
+    (when (and (windowp window) (integer-or-marker-p point))
+      (with-selected-window window
+        (goto-char point)
+        (leaf-tree--activate-entry)))))
 
-(defun leaf-tree--advice-imenu-list--insert-entry (fn &rest args)
-  "Around advice for FN with ARGS.
-This code based on `imenu-list' (2019/03/15 hash:4600873)
-See `imenu-list--insert-entry'."
-  (let ((buf (or imenu-list--displayed-buffer (current-buffer))))
-    (if (not (buffer-local-value 'leaf-tree-mode buf))
-        (apply fn args)
-      (seq-let (entry depth) args
-        (if (imenu--subalist-p entry)
-            (progn
-              (insert (imenu-list--depth-string depth))
-              (insert-button (format "+ %s" (car entry))
-                             'face (imenu-list--get-face depth t)
-                             'help-echo (format (if leaf-tree-click-group-to-hide
-                                                    "Toggle: %s"
-                                                  "Go to: %s")
-                                                (car entry))
-                             'follow-link t
-                             'action
-                             (if leaf-tree-click-group-to-hide
-                                 #'imenu-list--action-toggle-hs
-                               #'imenu-list--action-goto-entry))
-              (insert "\n"))
-          (insert (imenu-list--depth-string depth))
-          (insert-button (format "%s" (car entry))
-                         'face (imenu-list--get-face depth nil)
-                         'help-echo (format "Go to: %s"
-                                            (car entry))
-                         'follow-link t
-                         'action #'imenu-list--action-goto-entry)
-          (insert "\n"))))))
+(define-minor-mode leaf-tree--sidebar-mode
+  "Use leaf-tree activation commands in the Imenu List sidebar."
+  :group 'leaf-tree
+  :keymap (let ((map (make-sparse-keymap)))
+            (define-key map (kbd "RET") #'leaf-tree--activate-entry)
+            (define-key map (kbd "SPC") #'leaf-tree--display-entry)
+            map))
 
-(defun leaf-tree--safe-mapcar (fn seq)
-  "Apply FN to each element of SEQ, and make a list of the results.
-The result is a list just as long as SEQUENCE.
-SEQ may be a list, a vector, a 'bool-vector, or a string.
-Unlike `mapcar', it works well with dotlist (last cdr is non-nil list)."
-  (when (cdr (last seq))
-    (setq seq (cl-copy-list seq))
-    (setcdr (last seq) nil))
-  (mapcar fn seq))
+(defun leaf-tree--update-sidebar ()
+  "Install leaf group actions on buttons in the current sidebar."
+  (let ((active (and (buffer-live-p imenu-list--displayed-buffer)
+                     (buffer-local-value 'leaf-tree-mode imenu-list--displayed-buffer))))
+    (with-current-buffer (imenu-list-get-buffer-create)
+      (leaf-tree--sidebar-mode (if active 1 -1))
+      (when active
+        (save-excursion
+          (goto-char (point-min))
+          (dolist (entry imenu-list--line-entries)
+            (when (imenu--subalist-p entry)
+              (let ((button (next-button (point) t)))
+                (when button
+                  (button-put button 'action #'leaf-tree--click-entry)
+                  (button-put button 'help-echo
+                              (if (and (not leaf-tree-click-group-to-hide)
+                                       (get-text-property 0 'leaf-tree-position (car entry)))
+                                  (format "Go to: %s" (car entry))
+                                (format "Toggle: %s" (car entry)))))))
+            (forward-line)))))))
 
-(defun leaf-tree--advice-imenu-list--insert-entries-internal (fn &rest args)
-  "Around advice for FN with ARGS.
-This code based on `imenu-list' (2020/08/05 hash:b502223)
-See `insert-entries-internal'."
-  (let ((buf (or imenu-list--displayed-buffer (current-buffer))))
-    (if (not (buffer-local-value 'leaf-tree-mode buf))
-        (apply fn args)
-      (seq-let (index-alist depth) args
-        (leaf-tree--safe-mapcar
-         (lambda (entry)
-           (setq imenu-list--line-entries (cons entry imenu-list--line-entries))
-           (imenu-list--insert-entry entry depth)
-           (when (imenu--subalist-p entry)
-             (imenu-list--insert-entries-internal (cdr entry) (1+ depth))))
-         index-alist)))))
+(defun leaf-tree--sidebar-windows ()
+  "Return windows displaying the Imenu List sidebar."
+  (let ((buffer (get-buffer imenu-list-buffer-name)))
+    (when buffer
+      (get-buffer-window-list buffer nil t))))
 
-
-;;; Main
+(defun leaf-tree--enable ()
+  "Install the leaf index and show the sidebar."
+  (unless leaf-tree--imenu-settings
+    (setq leaf-tree--imenu-settings
+          (mapcar (lambda (symbol)
+                    (list symbol (local-variable-p symbol) (symbol-value symbol)))
+                  '(imenu-create-index-function imenu--index-alist)))
+    (setq-local imenu-create-index-function #'leaf-tree--create-index)
+    (setq-local imenu--index-alist nil)
+    (add-hook 'change-major-mode-hook #'leaf-tree--disable nil t)
+    (add-hook 'kill-buffer-hook #'leaf-tree--disable nil t)
+    (cl-pushnew (current-buffer) leaf-tree--buffers)
+    (add-hook 'imenu-list-update-hook #'leaf-tree--update-sidebar)
+    (let ((windows (leaf-tree--sidebar-windows)))
+      (cond
+       ((and (not windows) (not imenu-list-minor-mode))
+        (setq leaf-tree--started-imenu-list t)
+        (imenu-list-minor-mode 1))
+       (t
+        (unless (get-buffer-window imenu-list-buffer-name)
+          (imenu-list-get-buffer-create)
+          (imenu-list-show-noselect))
+        (setq imenu-list--last-location nil)
+        (imenu-list-update)))
+      (dolist (window (leaf-tree--sidebar-windows))
+        (unless (memq window windows)
+          (cl-pushnew window leaf-tree--opened-windows))))))
 
-(defvar leaf-tree--imenu-list-minor-mode-value nil
-  "Stored `imenu-list-minor-mode' value before minor-mode enable.")
-
-(defun leaf-tree--setup ()
-  "Setup leaf-tree."
-  (setq leaf-tree--imenu-list-minor-mode-value (if imenu-list-minor-mode 1 -1))
-  (pcase-dolist (`(,sym . ,fn) leaf-tree-advice-alist)
-    (advice-add sym :around fn))
-  (imenu-list-minor-mode)
-  (imenu-list-update 'force))
-
-(defun leaf-tree--teardown ()
-  "Teardown leaf-tree."
-  (imenu-list-minor-mode leaf-tree--imenu-list-minor-mode-value)
-  (pcase-dolist (`(,sym . ,fn) leaf-tree-advice-alist)
-    (advice-remove sym fn)))
+(defun leaf-tree--disable (&optional restore-index)
+  "Restore Imenu settings and release the sidebar.
+With RESTORE-INDEX, refresh the ordinary index of the current buffer."
+  (when leaf-tree--imenu-settings
+    (dolist (setting leaf-tree--imenu-settings)
+      (let ((symbol (nth 0 setting)))
+        (if (nth 1 setting)
+            (set (make-local-variable symbol) (nth 2 setting))
+          (kill-local-variable symbol))))
+    (setq leaf-tree--imenu-settings nil
+          leaf-tree--buffers (delq (current-buffer) leaf-tree--buffers))
+    (remove-hook 'change-major-mode-hook #'leaf-tree--disable t)
+    (remove-hook 'kill-buffer-hook #'leaf-tree--disable t)
+    (when (eq imenu-list--displayed-buffer (current-buffer))
+      (let ((sidebar (get-buffer imenu-list-buffer-name)))
+        (setq imenu-list--displayed-buffer nil
+              imenu-list--imenu-entries nil
+              imenu-list--line-entries nil
+              imenu-list--last-location nil)
+        (when sidebar
+          (with-current-buffer sidebar
+            (leaf-tree--sidebar-mode -1)
+            (let ((inhibit-read-only t))
+              (erase-buffer))))))
+    (unless leaf-tree--buffers
+      (remove-hook 'imenu-list-update-hook #'leaf-tree--update-sidebar)
+      (when (and leaf-tree--started-imenu-list imenu-list-minor-mode)
+        (imenu-list-minor-mode -1))
+      (dolist (window (leaf-tree--sidebar-windows))
+        (when (memq window leaf-tree--opened-windows)
+          (quit-window nil window)))
+      (setq leaf-tree--started-imenu-list nil
+            leaf-tree--opened-windows nil))
+    (when (and (not imenu-list--displayed-buffer)
+               (leaf-tree--sidebar-windows))
+      (let ((source (or (and restore-index (current-buffer))
+                        (car leaf-tree--buffers))))
+        (when source
+          (with-current-buffer source
+            (when (imenu--make-index-alist t)
+              (imenu-list-update))))))))
 
 ;;;###autoload
 (define-minor-mode leaf-tree-mode
-  "Toggle `leaf' specific customizations for `imenu-list'."
-  :require 'leaf-tree
+  "Show a navigable tree of leaf forms in the Imenu List sidebar."
   :group 'leaf-tree
   :lighter " leaf-tree"
   (if leaf-tree-mode
-      (leaf-tree--setup)
-    (leaf-tree--teardown)))
+      (leaf-tree--enable)
+    (leaf-tree--disable t)))
 
 (provide 'leaf-tree)
 

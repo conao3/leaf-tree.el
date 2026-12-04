@@ -6,4 +6,5 @@
 (package-file "leaf-tree.el")
 
 (development
- (depends-on "cort"))
+ (depends-on "cort")
+ (depends-on "package-lint"))
