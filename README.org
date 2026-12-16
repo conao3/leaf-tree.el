@@ -51,7 +51,20 @@ To activate the sidebar, run:
 M-x leaf-tree-mode
 #+end_example
 
-The sidebar will display a hierarchical tree of all =leaf= declarations in your current buffer. Click or press =RET= to jump to a definition. Press =TAB= to fold or unfold a group. Activating the top-level =leaf-tree= heading also toggles the whole tree. Press =q= in the sidebar or run =M-x leaf-tree-mode= again from the source buffer to restore its usual Imenu index.
+The sidebar displays a hierarchy of =leaf= declarations in your current buffer.
+Click or press =RET= to jump to a definition, or press =SPC= to show it while
+keeping focus in the sidebar. Use =TAB= to fold or unfold a group. Activating
+the top-level =leaf-tree= heading toggles the whole tree; if there are no
+declarations, activating it does nothing.
+
+Press =/= in the sidebar or run =M-x leaf-tree-find= from an Emacs Lisp buffer
+to find a declaration by name. Candidates include the enclosing leaf names
+and line and column numbers, so repeated names are distinguishable. The
+command also works without opening the sidebar.
+
+Press =q= in the sidebar or run =M-x leaf-tree-mode= again from the source
+buffer to restore its usual Imenu index. If another source is still using
+leaf-tree, the sidebar stays open.
 
 * Configuration
 

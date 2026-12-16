@@ -234,4 +234,157 @@
                  (mapcar #'car imenu-list--line-entries)))))
      '(t t ("leaf-tree" "second")))))
 
+(cort-deftest leaf-tree/index-edge-cases
+  '((:equal
+     (leaf-tree-test--with-source
+         ")\n(leaf . ignored)\n(leaf parent (pair . (leaf child.name)))\n(leaf final)\n"
+       (leaf-tree-test--names (leaf-tree--create-index)))
+     '(("leaf-tree" ("parent" "child.name") "final")))
+    (:equal
+     (leaf-tree-test--with-source
+         "(leaf parent :config (leaf incomplete\n(leaf nested.name)\n"
+       (leaf-tree-test--names (leaf-tree--create-index)))
+     '(("leaf-tree" "parent" "incomplete" "nested.name")))
+    (:equal
+     (leaf-tree-test--with-source leaf-tree-test--sample
+       (re-search-forward "\\(outer\\)")
+       (let ((position (point))
+             (match (match-data)))
+         (leaf-tree--create-index)
+         (list (= position (point)) (equal match (match-data)))))
+     '(t t))
+    (:equal
+     (leaf-tree-test--with-source leaf-tree-test--sample
+       (let ((leaf-tree-regexp ""))
+         (leaf-tree-test--names (leaf-tree--create-index))))
+     '("leaf-tree"))))
+
+(cort-deftest leaf-tree/find
+  '((:equal
+     (leaf-tree-test--with-source "(leaf outer (leaf duplicate)) (leaf duplicate)"
+       (let ((leaf-tree-flat t)
+             (imenu-list-after-jump-hook nil)
+             labels)
+         (cl-letf (((symbol-function 'completing-read)
+                    (lambda (_prompt candidates &rest _)
+                      (setq labels (mapcar #'car candidates))
+                      (nth 1 labels))))
+           (leaf-tree-find))
+         (list labels (looking-at "(leaf duplicate))"))))
+     '(("outer (line 1, column 1)"
+        "outer / duplicate (line 1, column 13)"
+        "duplicate (line 1, column 31)") t))
+    (:equal
+     (leaf-tree-test--with-source ";; nothing to index"
+       (condition-case err
+           (leaf-tree-find)
+         (user-error (cadr err))))
+     "No leaf declarations in the source buffer")))
+
+(cort-deftest leaf-tree/activation-unit
+  '((:equal
+     (leaf-tree-test--with-source ";; empty"
+       (let ((source (current-buffer))
+             (root (car (leaf-tree--create-index)))
+             actions)
+         (with-temp-buffer
+           (let ((imenu-list--displayed-buffer source)
+                 (imenu-list--line-entries (list root)))
+             (cl-letf (((symbol-function 'imenu-list-goto-entry)
+                        (lambda () (push 'jump actions)))
+                       ((symbol-function 'hs-toggle-hiding)
+                        (lambda (&rest _) (push 'fold actions))))
+               (leaf-tree--activate-entry))))
+         actions))
+     nil)
+    (:equal
+     (leaf-tree-test--with-source leaf-tree-test--sample
+       (let ((source (current-buffer))
+             (root (car (leaf-tree--create-index)))
+             (action nil))
+         (setq-local leaf-tree-click-group-to-hide t)
+         (with-temp-buffer
+           (let ((imenu-list--displayed-buffer source)
+                 (imenu-list--line-entries (list (cadr root))))
+             (cl-letf (((symbol-function 'hs-toggle-hiding)
+                        (lambda (&rest _) (setq action 'fold))))
+               (leaf-tree--activate-entry))))
+         action))
+     'fold)))
+
+(cort-deftest leaf-tree/setup-rollback
+  '((:equal
+     (leaf-tree-test--with-source leaf-tree-test--sample
+       (let ((imenu-list-buffer-name " *leaf-tree-rollback-test-sidebar*")
+             (imenu-list-minor-mode nil)
+             (index-function imenu-create-index-function)
+             (update-hooks (default-value 'imenu-list-update-hook))
+             (location-hooks (default-value 'buffer-list-update-hook))
+             error-message)
+         (cl-letf (((symbol-function 'imenu-list-minor-mode)
+                    (lambda (&optional _) (error "Setup interrupted"))))
+           (condition-case err
+               (leaf-tree-mode 1)
+             (error (setq error-message (cadr err)))))
+         (list error-message
+               (eq imenu-create-index-function index-function)
+               (equal (default-value 'imenu-list-update-hook) update-hooks)
+               (equal (default-value 'buffer-list-update-hook) location-hooks)
+               (memq (current-buffer) leaf-tree--buffers)
+               (memq #'leaf-tree--invalidate-index after-change-functions)
+               leaf-tree-mode)))
+     '("Setup interrupted" t t t nil nil nil))))
+
+(cort-deftest leaf-tree/rescan-unit
+  '((:equal
+     (leaf-tree-test--with-source leaf-tree-test--sample
+       (let ((imenu-list-buffer-name " *leaf-tree-rescan-test-sidebar*")
+             (imenu-list-minor-mode nil)
+             (ordinary-function imenu-create-index-function))
+         ;; Keep the unit test independent of sidebar windows and timers.
+         (cl-letf (((symbol-function 'imenu-list-minor-mode) #'ignore))
+           (leaf-tree-mode 1)
+           (imenu--make-index-alist t)
+           (goto-char (point-max))
+           (insert "(leaf later)\n")
+           (let* ((invalidated (null imenu--index-alist))
+                  (root (assoc "leaf-tree" (imenu--make-index-alist t)))
+                  (names (leaf-tree-test--names (list root))))
+             (leaf-tree-mode -1)
+             (list invalidated names
+                   (eq imenu-create-index-function ordinary-function)
+                   (memq #'leaf-tree--invalidate-index after-change-functions))))))
+     '(t (("leaf-tree" ("outer" "inner") "last" "later")) t nil))))
+
+(cort-deftest leaf-tree/rescan
+  '((:equal
+     (leaf-tree-test--with-source leaf-tree-test--sample
+       (let ((imenu-list-focus-after-activation nil))
+         (leaf-tree-mode 1)
+         (imenu--make-index-alist t)
+         (goto-char (point-max))
+         (insert "(leaf another.name)\n")
+         (let ((invalidated (null imenu--index-alist)))
+           (with-selected-window (get-buffer-window imenu-list-buffer-name)
+             (imenu-list-refresh)
+             (list invalidated (mapcar #'car imenu-list--line-entries))))))
+     '(t ("leaf-tree" "outer" "inner" "last" "another.name")))))
+
+(cort-deftest leaf-tree/quit-to-other-source
+  '((:equal
+     (leaf-tree-test--with-source "(leaf first)"
+       (let ((imenu-list-focus-after-activation nil)
+             (first (current-buffer)))
+         (leaf-tree-mode 1)
+         (leaf-tree-test--with-source "(leaf second)"
+           (leaf-tree-mode 1)
+           (let ((second (current-buffer)))
+             (with-selected-window (get-buffer-window imenu-list-buffer-name)
+               (leaf-tree--quit-sidebar)
+               (list (eq imenu-list--displayed-buffer first)
+                     (buffer-local-value 'leaf-tree-mode first)
+                     (buffer-local-value 'leaf-tree-mode second)
+                     (mapcar #'car imenu-list--line-entries)))))))
+     '(t t nil ("leaf-tree" "first")))))
+
 ;;; leaf-tree-tests.el ends here

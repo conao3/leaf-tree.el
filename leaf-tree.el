@@ -36,7 +36,7 @@
 (require 'imenu-list)
 
 (defgroup leaf-tree nil
-  "Interactive folding Elisp code using :tag leaf keyword."
+  "Browse leaf declarations in Emacs Lisp buffers."
   :prefix "leaf-tree-"
   :group 'tools
   :link '(url-link :tag "Github" "https://github.com/conao3/leaf-tree.el"))
@@ -55,7 +55,8 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
 
 (defcustom leaf-tree-regexp
   "(\\(leaf\\)\\_>\\s-+\\(\\(?:\\sw\\|\\s_\\|\\\\.\\)+\\)"
-  "Match a leaf form and capture its operator and name in groups 1 and 2."
+  "Match a leaf form, capturing its operator and name in groups 1 and 2.
+The match should start at the opening parenthesis or its indentation."
   :group 'leaf-tree
   :type 'regexp)
 
@@ -77,18 +78,22 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
 (defvar leaf-tree--opened-windows nil
   "Sidebar windows opened while enabling leaf-tree.")
 
+(defvar leaf-tree--sidebar-mode)
+
 (defun leaf-tree--scan (limit)
   "Collect leaf entries before LIMIT, starting at point."
   (let (entries)
-    (while (re-search-forward leaf-tree-regexp limit t)
+    (while (and (< (point) limit) (re-search-forward leaf-tree-regexp limit t))
       (let* ((start (match-beginning 0))
              (name (match-string-no-properties 2))
              (open (save-excursion
                      (goto-char start)
-                     (skip-chars-forward " \t")
+                     (skip-chars-forward " \t" (match-end 0))
                      (point))))
         ;; After a real opening parenthesis, OPEN is the innermost list.
-        (when (eq open (nth 1 (save-excursion (syntax-ppss (1+ open)))))
+        ;; A bare dot is Lisp's dotted-pair delimiter, not a leaf name.
+        (when (and name (not (equal name ".")) (eq (char-after open) ?\()
+                   (eq open (nth 1 (save-excursion (syntax-ppss (1+ open))))))
           (let* ((marker (copy-marker open t))
                  (end (unless leaf-tree-flat
                         (condition-case nil
@@ -100,22 +105,76 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
             (push (if children
                       (cons (propertize name 'leaf-tree-position marker) children)
                     (cons name marker))
-                  entries)))))
+                  entries)))
+        ;; A user-supplied regexp may match without consuming input.
+        (when (= start (point))
+          (forward-char))))
     (nreverse entries)))
 
 (defun leaf-tree--create-index ()
   "Return an Imenu index of the current buffer's leaf forms."
   (save-excursion
-    (goto-char (point-min))
-    (let ((entries (leaf-tree--scan (point-max)))
-          (title (if leaf-tree-flat "leaf-tree (flat)" "leaf-tree")))
-      (list (if entries
-                (cons title entries)
-              (cons title (copy-marker (point-min))))))))
+    (save-match-data
+      (goto-char (point-min))
+      (let ((entries (leaf-tree--scan (point-max)))
+            (title (propertize (if leaf-tree-flat "leaf-tree (flat)" "leaf-tree")
+                               'leaf-tree-root t)))
+        (list (cons title (or entries (copy-marker (point-min)))))))))
+
+(defun leaf-tree--entry-marker (entry)
+  "Return the source marker of ENTRY, or nil for a synthetic entry."
+  (unless (get-text-property 0 'leaf-tree-root (car entry))
+    (if (imenu--subalist-p entry)
+        (get-text-property 0 'leaf-tree-position (car entry))
+      (cdr entry))))
+
+(defun leaf-tree--completion-entries (entries &optional parents)
+  "Collect (label . marker) pairs for ENTRIES under the given PARENTS."
+  (let (choices)
+    (dolist (entry entries)
+      (let* ((path (cons (substring-no-properties (car entry)) parents))
+             (marker (leaf-tree--entry-marker entry)))
+        (when marker
+          (push (cons (format "%s (line %d, column %d)"
+                              (mapconcat #'identity (reverse path) " / ")
+                              (line-number-at-pos marker)
+                              (save-excursion (goto-char marker)
+                                              (1+ (current-column))))
+                      marker)
+                choices))
+        (when (imenu--subalist-p entry)
+          (dolist (child (leaf-tree--completion-entries (cdr entry) path))
+            (push child choices)))))
+    (nreverse choices)))
+
+;;;###autoload
+(defun leaf-tree-find ()
+  "Find a leaf declaration by name in the current source buffer.
+When invoked from the sidebar, search its associated source buffer.
+Include enclosing leaf names and source locations in the candidates."
+  (interactive)
+  (let* ((source (if leaf-tree--sidebar-mode
+                     imenu-list--displayed-buffer
+                   (current-buffer)))
+         (choices (and (buffer-live-p source)
+                       (with-current-buffer source
+                         ;; Show the paths even when the sidebar is flat.
+                         (let* ((leaf-tree-flat nil)
+                                (root (car (leaf-tree--create-index))))
+                           (when (imenu--subalist-p root)
+                             (leaf-tree--completion-entries (cdr root))))))))
+    (unless choices
+      (user-error "No leaf declarations in the source buffer"))
+    (let* ((choice (completing-read "Leaf: " choices nil t))
+           (marker (cdr (assoc choice choices))))
+      (when (and marker (marker-buffer marker))
+        (pop-to-buffer (marker-buffer marker))
+        (goto-char marker)
+        (run-hooks 'imenu-list-after-jump-hook)))))
 
 (defun leaf-tree--sidebar-entry (&optional position)
   "Return the Imenu entry on the sidebar line at POSITION or point."
-  (nth (1- (line-number-at-pos position)) imenu-list--line-entries))
+  (nth (1- (line-number-at-pos position t)) imenu-list--line-entries))
 
 (defun leaf-tree--group-key (entry)
   "Identify group ENTRY by its title and source marker."
@@ -142,16 +201,20 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
   "Jump to the leaf at point, or toggle a group."
   (interactive)
   (let* ((entry (leaf-tree--sidebar-entry))
+         (source imenu-list--displayed-buffer)
          (group (imenu--subalist-p entry))
-         (position (and group (get-text-property 0 'leaf-tree-position (car entry)))))
-    (cond
-     ((and group (or leaf-tree-click-group-to-hide (not position)))
-      (hs-toggle-hiding))
-     (position
-      (pop-to-buffer imenu-list--displayed-buffer)
-      (imenu (cons (car entry) position))
-      (run-hooks 'imenu-list-after-jump-hook))
-     (entry (imenu-list-goto-entry)))))
+         (marker (and entry (leaf-tree--entry-marker entry))))
+    (when (and entry (buffer-live-p source))
+      (cond
+       ((and group (or (not marker)
+                       (buffer-local-value 'leaf-tree-click-group-to-hide source)))
+        (hs-toggle-hiding))
+       ((and group (eq (marker-buffer marker) source))
+        (pop-to-buffer source)
+        (imenu (cons (car entry) marker))
+        (run-hooks 'imenu-list-after-jump-hook))
+       ((and (markerp marker) (eq (marker-buffer marker) source))
+        (imenu-list-goto-entry))))))
 
 (defun leaf-tree--display-entry ()
   "Activate the entry at point and keep focus on the sidebar."
@@ -160,14 +223,19 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
     (leaf-tree--activate-entry)))
 
 (defun leaf-tree--click-entry (event)
-  "Activate the sidebar entry clicked in mouse EVENT."
-  (let* ((position (event-end event))
-         (window (posn-window position))
-         (point (posn-point position)))
-    (when (and (windowp window) (integer-or-marker-p point))
-      (with-selected-window window
-        (goto-char point)
-        (leaf-tree--activate-entry)))))
+  "Activate the sidebar entry from mouse EVENT or a button object."
+  (if (or (markerp event) (overlayp event))
+      (progn
+        (goto-char (button-start event))
+        (leaf-tree--activate-entry))
+    (when (mouse-event-p event)
+      (let* ((position (event-end event))
+             (window (posn-window position))
+             (point (posn-point position)))
+        (when (and (window-live-p window) (integer-or-marker-p point))
+          (with-selected-window window
+            (goto-char point)
+            (leaf-tree--activate-entry)))))))
 
 (defun leaf-tree--quit-sidebar ()
   "Exit leaf-tree in the buffer displayed by the sidebar."
@@ -184,6 +252,7 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
   :keymap (let ((map (make-sparse-keymap)))
             (define-key map (kbd "RET") #'leaf-tree--activate-entry)
             (define-key map (kbd "SPC") #'leaf-tree--display-entry)
+            (define-key map (kbd "/") #'leaf-tree-find)
             (define-key map (kbd "q") #'leaf-tree--quit-sidebar)
             map)
   (if leaf-tree--sidebar-mode
@@ -207,7 +276,8 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
           (save-excursion
             (goto-char (point-min))
             (dolist (entry imenu-list--line-entries)
-              (when (imenu--subalist-p entry)
+              (when (or (imenu--subalist-p entry)
+                        (get-text-property 0 'leaf-tree-root (car entry)))
                 (let ((key (leaf-tree--group-key entry))
                       (button (next-button (point) t)))
                   (when (member key folds)
@@ -215,11 +285,14 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
                   (when button
                     (button-put button 'action #'leaf-tree--click-entry)
                     (button-put button 'help-echo
-                                (format (if (and (cdr key)
-                                                 (not leaf-tree-click-group-to-hide))
-                                            "Go to: %s"
-                                          "Toggle: %s")
-                                        (car entry))))))
+                                (cond
+                                 ((not (imenu--subalist-p entry))
+                                  "No leaf declarations")
+                                 ((and (cdr key)
+                                       (not (buffer-local-value
+                                             'leaf-tree-click-group-to-hide source)))
+                                  (format "Go to: %s" (car entry)))
+                                 (t (format "Toggle: %s" (car entry))))))))
               (forward-line))
             (let ((hs-allow-nesting t)
                   (hs-hide-hook nil))
@@ -230,7 +303,7 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
 (defun leaf-tree--invalidate-sidebar-location ()
   "Reset the sidebar location when switching buffers."
   ;; Imenu List compares marker positions without comparing their buffers.
-  (let ((previous (and imenu-list--last-location
+  (let ((previous (and (markerp imenu-list--last-location)
                        (marker-buffer imenu-list--last-location)))
         (source (window-buffer (selected-window))))
     (when (and previous (not (eq previous source))
@@ -244,6 +317,10 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
     (when buffer
       (get-buffer-window-list buffer nil t))))
 
+(defun leaf-tree--invalidate-index (&rest _change)
+  "Discard the cached leaf index after a source buffer edit."
+  (setq imenu--index-alist nil))
+
 (defun leaf-tree--enable ()
   "Install the leaf index and show the sidebar."
   (unless leaf-tree--imenu-settings
@@ -253,25 +330,27 @@ Use \\[hs-toggle-hiding] to fold or unfold a group independently."
                   '(imenu-create-index-function imenu--index-alist)))
     (setq-local imenu-create-index-function #'leaf-tree--create-index)
     (setq-local imenu--index-alist nil)
+    (add-hook 'after-change-functions #'leaf-tree--invalidate-index nil t)
     (add-hook 'change-major-mode-hook #'leaf-tree--disable nil t)
     (add-hook 'kill-buffer-hook #'leaf-tree--disable nil t)
     (cl-pushnew (current-buffer) leaf-tree--buffers)
     (add-hook 'imenu-list-update-hook #'leaf-tree--update-sidebar)
     (add-hook 'buffer-list-update-hook #'leaf-tree--invalidate-sidebar-location)
     (let ((windows (leaf-tree--sidebar-windows)))
-      (cond
-       ((and (not windows) (not imenu-list-minor-mode))
-        (setq leaf-tree--started-imenu-list t)
-        (imenu-list-minor-mode 1))
-       (t
-        (unless (get-buffer-window imenu-list-buffer-name)
-          (imenu-list-get-buffer-create)
-          (imenu-list-show-noselect))
-        (setq imenu-list--last-location nil)
-        (imenu-list-update)))
-      (dolist (window (leaf-tree--sidebar-windows))
-        (unless (memq window windows)
-          (cl-pushnew window leaf-tree--opened-windows))))))
+      (unwind-protect
+          (cond
+           ((and (not windows) (not imenu-list-minor-mode))
+            (setq leaf-tree--started-imenu-list t)
+            (imenu-list-minor-mode 1))
+           (t
+            (unless (get-buffer-window imenu-list-buffer-name)
+              (imenu-list-get-buffer-create)
+              (imenu-list-show-noselect))
+            (setq imenu-list--last-location nil)
+            (imenu-list-update)))
+        (dolist (window (leaf-tree--sidebar-windows))
+          (unless (memq window windows)
+            (cl-pushnew window leaf-tree--opened-windows)))))))
 
 (defun leaf-tree--disable (&optional restore-index)
   "Restore Imenu settings and release the sidebar.
@@ -285,6 +364,7 @@ With RESTORE-INDEX, refresh the ordinary index of the current buffer."
     (setq leaf-tree--imenu-settings nil
           leaf-tree--folds nil
           leaf-tree--buffers (delq (current-buffer) leaf-tree--buffers))
+    (remove-hook 'after-change-functions #'leaf-tree--invalidate-index t)
     (remove-hook 'change-major-mode-hook #'leaf-tree--disable t)
     (remove-hook 'kill-buffer-hook #'leaf-tree--disable t)
     (when (eq imenu-list--displayed-buffer (current-buffer))
@@ -311,8 +391,8 @@ With RESTORE-INDEX, refresh the ordinary index of the current buffer."
             leaf-tree--opened-windows nil))
     (when (and (not imenu-list--displayed-buffer)
                (leaf-tree--sidebar-windows))
-      (let ((source (or (and restore-index (current-buffer))
-                        (car leaf-tree--buffers))))
+      (let ((source (or (car leaf-tree--buffers)
+                        (and restore-index (current-buffer)))))
         (when source
           (with-current-buffer source
             (when (imenu--make-index-alist t)
@@ -324,7 +404,12 @@ With RESTORE-INDEX, refresh the ordinary index of the current buffer."
   :group 'leaf-tree
   :lighter " leaf-tree"
   (if leaf-tree-mode
-      (leaf-tree--enable)
+      (condition-case err
+          (leaf-tree--enable)
+        ((error quit)
+         (setq leaf-tree-mode nil)
+         (leaf-tree--disable)
+         (signal (car err) (cdr err))))
     (leaf-tree--disable t)))
 
 (provide 'leaf-tree)
