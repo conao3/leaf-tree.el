@@ -312,6 +312,24 @@
          action))
      'fold)))
 
+(cort-deftest leaf-tree/sidebar-entry
+  '((:equal
+     ;; Emacs 25 accepts only the position argument of `line-number-at-pos'.
+     (let ((line-number (symbol-function 'line-number-at-pos))
+           (imenu-list--line-entries '(("one") ("two") ("three"))))
+       (with-temp-buffer
+         (insert "one\ntwo\nthree\n")
+         (goto-char (point-min))
+         (forward-line)
+         (narrow-to-region (point) (point-max))
+         (cl-letf (((symbol-function 'line-number-at-pos)
+                    (lambda (&optional position)
+                      (funcall line-number position))))
+           (list (leaf-tree--sidebar-entry)
+                 (leaf-tree--sidebar-entry (1- (point-max)))
+                 (= (point-min) (point))))))
+     '(("two") ("three") t))))
+
 (cort-deftest leaf-tree/setup-rollback
   '((:equal
      (leaf-tree-test--with-source leaf-tree-test--sample

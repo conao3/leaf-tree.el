@@ -174,7 +174,10 @@ Include enclosing leaf names and source locations in the candidates."
 
 (defun leaf-tree--sidebar-entry (&optional position)
   "Return the Imenu entry on the sidebar line at POSITION or point."
-  (nth (1- (line-number-at-pos position t)) imenu-list--line-entries))
+  (nth (1- (save-restriction
+             (widen)
+             (line-number-at-pos position)))
+       imenu-list--line-entries))
 
 (defun leaf-tree--group-key (entry)
   "Identify group ENTRY by its title and source marker."
