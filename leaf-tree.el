@@ -128,23 +128,31 @@ The match should start at the opening parenthesis or its indentation."
         (get-text-property 0 'leaf-tree-position (car entry))
       (cdr entry))))
 
-(defun leaf-tree--completion-entries (entries &optional parents)
-  "Collect (label . marker) pairs for ENTRIES under the given PARENTS."
-  (let (choices)
-    (dolist (entry entries)
-      (let* ((path (cons (substring-no-properties (car entry)) parents))
-             (marker (leaf-tree--entry-marker entry)))
-        (when marker
-          (push (cons (format "%s (line %d, column %d)"
-                              (mapconcat #'identity (reverse path) " / ")
-                              (line-number-at-pos marker)
-                              (save-excursion (goto-char marker)
-                                              (1+ (current-column))))
-                      marker)
-                choices))
-        (when (imenu--subalist-p entry)
-          (dolist (child (leaf-tree--completion-entries (cdr entry) path))
-            (push child choices)))))
+(defun leaf-tree--completion-entries (entries)
+  "Collect (label . marker) pairs for ENTRIES in source order."
+  (let ((start (point-min))
+        (line 1)
+        choices)
+    ;; Parents precede their children, so count each line only once.
+    (cl-labels
+        ((collect (items parents)
+           (dolist (entry items)
+             (let ((path (cons (substring-no-properties (car entry)) parents))
+                   (marker (leaf-tree--entry-marker entry)))
+               (when marker
+                 (goto-char marker)
+                 (let ((bol (line-beginning-position)))
+                   (unless (= start bol)
+                     (cl-incf line (count-lines start bol))
+                     (setq start bol)))
+                 (push (cons (format "%s (line %d, column %d)"
+                                     (mapconcat #'identity (reverse path) " / ")
+                                     line (1+ (current-column)))
+                             marker)
+                       choices))
+               (when (imenu--subalist-p entry)
+                 (collect (cdr entry) path))))))
+      (save-excursion (collect entries nil)))
     (nreverse choices)))
 
 ;;;###autoload
@@ -321,8 +329,11 @@ Include enclosing leaf names and source locations in the candidates."
       (get-buffer-window-list buffer nil t))))
 
 (defun leaf-tree--invalidate-index (&rest _change)
-  "Discard the cached leaf index after a source buffer edit."
-  (setq imenu--index-alist nil))
+  "Discard the leaf and saved ordinary indexes after a source edit."
+  (setq imenu--index-alist nil)
+  (let ((saved (assq 'imenu--index-alist leaf-tree--imenu-settings)))
+    (when (nth 1 saved)
+      (setf (nth 2 saved) nil))))
 
 (defun leaf-tree--enable ()
   "Install the leaf index and show the sidebar."

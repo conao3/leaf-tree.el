@@ -275,6 +275,17 @@
         "outer / duplicate (line 1, column 13)"
         "duplicate (line 1, column 31)") t))
     (:equal
+     (leaf-tree-test--with-source (concat "hidden\n" leaf-tree-test--sample)
+       (forward-line 1)
+       (narrow-to-region (point) (point-max))
+       (goto-char (point-max))
+       (let ((entries (cdar (leaf-tree--create-index))))
+         (list (mapcar #'car (leaf-tree--completion-entries entries))
+               (= (point) (point-max)))))
+     '(("outer (line 1, column 1)"
+        "outer / inner (line 3, column 3)"
+        "last (line 4, column 1)") t))
+    (:equal
      (leaf-tree-test--with-source ";; nothing to index"
        (condition-case err
            (leaf-tree-find)
@@ -352,6 +363,30 @@
                (memq #'leaf-tree--invalidate-index after-change-functions)
                leaf-tree-mode)))
      '("Setup interrupted" t t t nil nil nil))))
+
+(cort-deftest leaf-tree/ordinary-cache
+  '((:equal
+     (leaf-tree-test--with-source "(defun old ())\n(leaf one)\n"
+       (let ((imenu-list-focus-after-activation nil)
+             (imenu-auto-rescan nil)
+             (ordinary-function imenu-create-index-function))
+         (imenu--make-index-alist t)
+         (let ((cache imenu--index-alist))
+           (leaf-tree-mode 1)
+           (leaf-tree-mode -1)
+           (let ((preserved (eq cache imenu--index-alist)))
+             (leaf-tree-mode 1)
+             (goto-char (point-max))
+             (insert "(defun new ())\n")
+             (when (fboundp 'imenu-flush-cache)
+               (imenu-flush-cache))
+             (leaf-tree-mode -1)
+             (list preserved
+                   (eq ordinary-function imenu-create-index-function)
+                   (local-variable-p 'imenu--index-alist)
+                   (null imenu--index-alist)
+                   (car (assoc "new" (imenu--make-index-alist t))))))))
+     '(t t t t "new"))))
 
 (cort-deftest leaf-tree/rescan-unit
   '((:equal
